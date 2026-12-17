@@ -35,19 +35,29 @@ const D = (() => {
     const g = good[kind], now = Date.now();
     return [...(g ? [g] : []), ...arr.filter((u) => u !== g)].filter((u) => !(bad.get(u) > now));
   };
-  // Try instances one by one until fn(base) succeeds.
-  async function tryKind(kind, fn, max = 6) {
-    const L = await loadLists(); let err, n = 0;
-    for (const base of order(L[kind], kind)) {
-      if (n++ >= max) break;
-      try { const r = await fn(base); good[kind] = base; LSet('good', good); return r; }
-      catch (e) { err = e; bad.set(base, Date.now() + 5 * 60e3); }
+  // Try instances in parallel batches of 3 until fn(base) succeeds; collect reasons.
+  const reasons = [];
+  async function tryKind(kind, fn, max = 9) {
+    const L = await loadLists(); const list = order(L[kind], kind).slice(0, max);
+    for (let i = 0; i < list.length; i += 3) {
+      const batch = list.slice(i, i + 3);
+      try {
+        const { base, r } = await Promise.any(batch.map(async (base) => {
+          try { return { base, r: await fn(base) }; }
+          catch (e) { bad.set(base, Date.now() + 3 * 60e3); reasons.push(`${kind}:${new URL(base).host} ${e.name === 'AbortError' ? 'timeout' : e.message}`); throw e; }
+        }));
+        good[kind] = base; LSet('good', good); return r;
+      } catch {}
     }
-    throw err || new Error('no ' + kind + ' instance');
+    throw new Error('no ' + kind + ' instance worked');
   }
   async function any(pipedFn, invFn) {
+    reasons.length = 0;
     try { return await tryKind('piped', pipedFn); }
-    catch (e1) { try { return await tryKind('inv', invFn, 4); } catch (e2) { throw new Error('All public servers failed. Try again in a minute.'); } }
+    catch { try { return await tryKind('inv', invFn, 6); } catch {
+      const tally = {}; reasons.forEach((x) => { const k = x.split(' ').slice(1).join(' '); tally[k] = (tally[k] || 0) + 1; });
+      const top = Object.entries(tally).sort((a, b) => b[1] - a[1]).slice(0, 2).map(([k, n]) => `${k} ×${n}`).join('; ');
+      const e = new Error(`All servers failed (${reasons.length} tried): ${top || 'unreachable'}`); e.details = reasons.slice(); throw e; } }
   }
 
   // ---- normalizers ----
@@ -67,36 +77,49 @@ const D = (() => {
     async (b) => ({ items: clean((await getJSON(`${b}/api/v1/trending?type=music`)).map(iCard)) }));
 
   // Resolve a playable URL. Also caches related videos from the same response.
+  // Returns {url, mime, audioUrl?}: when audioUrl is set the app plays video-only + audio in sync.
   const rcache = new Map();
+  const h = (x) => parseInt(x.quality || x.qualityLabel || x.height) || 0;
+  const pickVideo = (arr) => arr.filter((x) => h(x) <= 720).sort((a, b) => h(b) - h(a))[0];
   async function resolve(id, audio) {
     const key = id + (audio ? 'a' : 'v'), hit = rcache.get(key);
     if (hit && hit.exp > Date.now()) return hit;
     const out = await any(
       async (b) => {
-        const s = await getJSON(`${b}/streams/${id}`, 10000);
-        if (s.error) throw new Error(s.error);
+        const s = await getJSON(`${b}/streams/${id}`, 9000);
+        if (s.error || s.message) throw new Error(String(s.message || s.error).slice(0, 60));
         const related = clean((s.relatedStreams || []).map(pCard));
-        let url, mime;
-        if (audio) {
-          const a = (s.audioStreams || []).filter((x) => /mp4|m4a/.test(x.mimeType || x.format || '')).sort((x, y) => y.bitrate - x.bitrate)[0];
-          if (a) { url = a.url; mime = 'audio/mp4'; }
-        } else {
-          const m = (s.videoStreams || []).filter((x) => !x.videoOnly && /mp4/.test(x.mimeType || '')).sort((x, y) => parseInt(y.quality) - parseInt(x.quality))[0];
-          if (m) { url = m.url; mime = 'video/mp4'; }
+        const meta = { title: s.title, channel: s.uploader, duration: s.duration };
+        const aud = (s.audioStreams || []).filter((x) => /mp4|m4a/i.test(x.mimeType || '') || x.format === 'M4A').sort((x, y) => y.bitrate - x.bitrate)[0];
+        if (audio) { if (aud) return { url: aud.url, mime: 'audio/mp4', related, meta }; }
+        else {
+          const vs = s.videoStreams || [];
+          const muxed = pickVideo(vs.filter((x) => !x.videoOnly && /mp4/i.test(x.mimeType || '')));
+          if (muxed) return { url: muxed.url, mime: 'video/mp4', related, meta };
+          if (s.hls) return { url: s.hls, mime: 'application/vnd.apple.mpegurl', related, meta };
+          const vo = pickVideo(vs.filter((x) => x.videoOnly && /avc1/i.test(x.codec || x.mimeType || '')));
+          if (vo && aud) return { url: vo.url, audioUrl: aud.url, mime: 'video/mp4', related, meta };
         }
-        if (!url && s.hls) { url = s.hls; mime = 'application/vnd.apple.mpegurl'; } // Safari plays HLS natively
-        if (!url) throw new Error('no playable stream');
-        return { url, mime, related, meta: { title: s.title, channel: s.uploader, duration: s.duration } };
+        if (s.hls) return { url: s.hls, mime: 'application/vnd.apple.mpegurl', related, meta };
+        throw new Error('no playable stream');
       },
       async (b) => {
-        const s = await getJSON(`${b}/api/v1/videos/${id}?local=true`, 10000);
+        const s = await getJSON(`${b}/api/v1/videos/${id}?local=true`, 9000);
+        if (s.error) throw new Error(String(s.error).slice(0, 60));
         const related = clean((s.recommendedVideos || []).map(iCard));
-        let f;
-        if (audio) f = (s.adaptiveFormats || []).filter((x) => /audio\/mp4/.test(x.type)).sort((a, b2) => b2.bitrate - a.bitrate)[0];
-        else f = (s.formatStreams || []).filter((x) => /mp4/.test(x.type)).sort((a, b2) => parseInt(b2.qualityLabel) - parseInt(a.qualityLabel))[0];
-        if (!f) throw new Error('no playable stream');
-        const url = f.url.startsWith('http') ? f.url : b + f.url;
-        return { url, mime: audio ? 'audio/mp4' : 'video/mp4', related, meta: { title: s.title, channel: s.author, duration: s.lengthSeconds } };
+        const meta = { title: s.title, channel: s.author, duration: s.lengthSeconds };
+        const abs = (u) => (u.startsWith('http') ? u : b + u);
+        const ad = s.adaptiveFormats || [];
+        const aud = ad.filter((x) => /audio\/mp4/.test(x.type)).sort((x, y) => y.bitrate - x.bitrate)[0];
+        if (audio) { if (aud) return { url: abs(aud.url), mime: 'audio/mp4', related, meta }; }
+        else {
+          const muxed = pickVideo((s.formatStreams || []).filter((x) => /mp4/.test(x.type)));
+          if (muxed) return { url: abs(muxed.url), mime: 'video/mp4', related, meta };
+          if (s.hlsUrl) return { url: abs(s.hlsUrl), mime: 'application/vnd.apple.mpegurl', related, meta };
+          const vo = pickVideo(ad.filter((x) => /video\/mp4/.test(x.type) && /avc1/.test(x.type)));
+          if (vo && aud) return { url: abs(vo.url), audioUrl: abs(aud.url), mime: 'video/mp4', related, meta };
+        }
+        throw new Error('no playable stream');
       });
     out.exp = Date.now() + 40 * 60e3; rcache.set(key, out); return out;
   }

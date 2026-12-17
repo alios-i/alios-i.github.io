@@ -153,7 +153,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;heigh
 
 <div id="menu"><div id="menuBox"></div></div>
 <div id="toast"></div>
-<audio id="silent" loop playsinline></audio>
+<audio id="aux" playsinline preload="auto"></audio>
 
 <script src="data.js"></script>
 <script>
@@ -203,7 +203,7 @@ const cur = () => S.queue[S.idx];
 const slim = (x) => ({ id: x.id, title: x.title, channel: x.channel, thumb: x.thumb, duration: x.duration });
 
 /* ---------- toast / menu ---------- */
-let tt; const toast = (m) => { const t = $('#toast'); t.textContent = m; t.classList.add('on'); clearTimeout(tt); tt = setTimeout(() => t.classList.remove('on'), 1800); };
+let tt; const toast = (m, ms) => { const t = $('#toast'); t.textContent = m; t.style.whiteSpace = m.length > 40 ? 'normal' : 'nowrap'; t.classList.add('on'); clearTimeout(tt); tt = setTimeout(() => t.classList.remove('on'), ms || (m.length > 40 ? 6000 : 1800)); };
 function menu(items) {
   $('#menuBox').innerHTML = items.map((m, i) => `<button data-i="${i}">${ic(m.i)}<span>${esc(m.t)}</span></button>`).join('');
   $('#menu').classList.add('show');
@@ -215,7 +215,21 @@ $('#menu').addEventListener('click', (e) => { if (e.target.id === 'menu') $('#me
 const v = $('#v');
 let loadToken = 0, resumeAt = 0;
 
-async function srcFor(t) { return (await D.resolve(t.id, S.audioOnly)).url; }
+const aux = $('#aux');
+async function srcFor(t) { return D.resolve(t.id, S.audioOnly); }
+/* When a server only has video-only + audio files, play them together and keep them in sync. */
+function setSource(r) {
+  v.src = r.url;
+  if (r.audioUrl) { aux.src = r.audioUrl; v.muted = true; } else { aux.removeAttribute('src'); aux.load(); v.muted = false; }
+}
+const hasAux = () => !!aux.getAttribute('src');
+v.addEventListener('play', () => { if (hasAux()) { aux.currentTime = v.currentTime; aux.playbackRate = v.playbackRate; aux.play().catch(() => {}); } });
+v.addEventListener('pause', () => { if (hasAux()) aux.pause(); });
+v.addEventListener('waiting', () => { if (hasAux()) aux.pause(); });
+v.addEventListener('playing', () => { if (hasAux()) { aux.currentTime = v.currentTime; aux.play().catch(() => {}); } });
+v.addEventListener('seeked', () => { if (hasAux()) aux.currentTime = v.currentTime; });
+v.addEventListener('ratechange', () => { if (hasAux()) aux.playbackRate = v.playbackRate; });
+v.addEventListener('timeupdate', () => { if (hasAux() && !v.paused && Math.abs(aux.currentTime - v.currentTime) > 0.35) aux.currentTime = v.currentTime; });
 
 async function playIndex(i, { keepTime = false } = {}) {
   if (i < 0 || i >= S.queue.length) return;
@@ -226,7 +240,7 @@ async function playIndex(i, { keepTime = false } = {}) {
   renderPlayerInfo(); renderQueue(); loadRelated(t.id);
   $('#buf').classList.add('on');
   v.poster = t.thumb.replace('mqdefault', 'hqdefault');
-  try { const u = await srcFor(t); if (token !== loadToken) return; v.src = u; }
+  try { const r = await srcFor(t); if (token !== loadToken) return; setSource(r); }
   catch (e) { if (token !== loadToken) return; $('#buf').classList.remove('on'); toast(e.message || 'Couldn’t load video'); return; }
   v.playbackRate = S.speed;
   if (prevTime) v.addEventListener('loadedmetadata', () => { v.currentTime = prevTime; }, { once: true });
@@ -442,13 +456,13 @@ qEl.addEventListener('input', () => { clearTimeout(sg); const q = qEl.value.trim
 qEl.addEventListener('blur', () => setTimeout(() => ($('#sugg').style.display = 'none'), 200));
 
 /* ---------- keep audio alive when app is backgrounded ---------- */
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && !v.paused && !S.audioOnly) { /* iOS pauses <video> in background; switch to audio-only seamlessly */ S.audioOnly = true; persist(); renderToggles(); const t = v.currentTime; srcFor(cur()).then((u) => { v.src = u; v.addEventListener('loadedmetadata', () => { v.currentTime = t; v.play().catch(() => {}); }, { once: true }); }); S._autoAudio = true; }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && !v.paused && !S.audioOnly) { /* iOS pauses <video> in background; switch to audio-only seamlessly */ S.audioOnly = true; persist(); renderToggles(); const t = v.currentTime; srcFor(cur()).then((r) => { setSource(r); v.addEventListener('loadedmetadata', () => { v.currentTime = t; v.play().catch(() => {}); }, { once: true }); }); S._autoAudio = true; }
   else if (document.visibilityState === 'visible' && S._autoAudio) { S._autoAudio = false; S.audioOnly = false; persist(); renderToggles(); if (cur()) playIndex(S.idx, { keepTime: true }); } });
 
 /* ---------- boot ---------- */
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 renderTab(); renderToggles();
-if (cur()) { renderPlayerInfo(); renderQueue(); v.preload = 'metadata'; const p = store.get('pos'); srcFor(cur()).then((u) => { v.src = u; if (p?.id === cur().id) v.addEventListener('loadedmetadata', () => { v.currentTime = p.t; }, { once: true }); }).catch(() => {}); loadRelated(cur().id); setMedia(); }
+if (cur()) { renderPlayerInfo(); renderQueue(); v.preload = 'metadata'; const p = store.get('pos'); srcFor(cur()).then((r) => { setSource(r); if (p?.id === cur().id) v.addEventListener('loadedmetadata', () => { v.currentTime = p.t; }, { once: true }); }).catch(() => {}); loadRelated(cur().id); setMedia(); }
 </script>
 </body>
 </html>
