@@ -59,7 +59,7 @@ const D = (() => {
     catch { try { return await tryKind('inv', invFn, 6, op); } catch {
       const tally = {}; reasons.forEach((x) => { const k = x.split(' ').slice(1).join(' '); tally[k] = (tally[k] || 0) + 1; });
       const top = Object.entries(tally).sort((a, b) => b[1] - a[1]).slice(0, 2).map(([k, n]) => `${k} ×${n}`).join('; ');
-      const e = new Error(`[v4] All servers failed (${reasons.length} tried): ${top || 'unreachable'}`); e.details = reasons.slice(); throw e; } }
+      const e = new Error(`[v5] All servers failed (${reasons.length} tried): ${top || 'unreachable'}`); e.details = reasons.slice(); throw e; } }
   }
 
   // ---- normalizers ----
@@ -82,7 +82,11 @@ const D = (() => {
   // Returns {url, mime, audioUrl?}: when audioUrl is set the app plays video-only + audio in sync.
   const rcache = new Map();
   const h = (x) => parseInt(x.quality || x.qualityLabel || x.height) || 0;
-  const pickVideo = (arr) => arr.filter((x) => h(x) <= 720).sort((a, b) => h(b) - h(a))[0] || arr.sort((a, b) => h(a) - h(b))[0];
+  const VEL = document.createElement('video');
+  const typeOf = (x) => { const m = x.mimeType || x.type || 'video/mp4'; return /codecs/.test(m) || !x.codec ? m : `${m}; codecs="${x.codec}"`; };
+  const playable = (x) => { try { return VEL.canPlayType(typeOf(x)) !== ''; } catch { return true; } };
+  const pickVideo = (arr) => { const ok = arr.filter(playable), pool = ok.length ? ok : arr; return pool.filter((x) => h(x) <= 720).sort((a, b) => h(b) - h(a))[0] || pool.sort((a, b) => h(a) - h(b))[0]; };
+  const codecOf = (x) => ((x.codec || x.type || x.mimeType || '').match(/avc1|vp9|vp09|av01/i) || [''])[0].replace(/vp09/i, 'vp9').replace(/av01/i, 'av1').replace(/avc1/i, 'h264');
   const isAvc = (x) => /avc1/i.test(x.codec || x.mimeType || x.type || '');
   async function resolve(id, audio) {
     const key = id + (audio ? 'a' : 'v'), hit = rcache.get(key);
@@ -99,11 +103,11 @@ const D = (() => {
         else {
           const vs = s.videoStreams || [];
           const muxed = pickVideo(vs.filter((x) => !x.videoOnly && /mp4/i.test(x.mimeType || '')));
-          if (muxed) return { url: muxed.url, mime: 'video/mp4', related, meta };
+          if (muxed) return { url: muxed.url, mime: 'video/mp4', related, meta, label: h(muxed) + 'p' };
           if (s.hls) return { url: s.hls, mime: 'application/vnd.apple.mpegurl', related, meta };
           const voAll = vs.filter((x) => x.videoOnly);
           const vo = pickVideo(voAll.filter(isAvc)) || pickVideo(voAll.filter((x) => /mp4/i.test(x.mimeType || ''))) || pickVideo(voAll);
-          if (vo && aud) return { url: vo.url, audioUrl: aud.url, mime: 'video/mp4', related, meta };
+          if (vo && aud) return { url: vo.url, audioUrl: aud.url, mime: 'video/mp4', related, meta, label: h(vo) + 'p ' + codecOf(vo) };
         }
         if (s.hls) return { url: s.hls, mime: 'application/vnd.apple.mpegurl', related, meta };
         throw new Error('no playable stream');
@@ -119,15 +123,15 @@ const D = (() => {
         if (audio) { if (aud) return { url: abs(aud.url), mime: 'audio/mp4', related, meta }; }
         else {
           const muxed = pickVideo((s.formatStreams || []).filter((x) => /mp4/.test(x.type)));
-          if (muxed) return { url: abs(muxed.url), mime: 'video/mp4', related, meta };
+          if (muxed) return { url: abs(muxed.url), mime: 'video/mp4', related, meta, label: h(muxed) + 'p' };
           if (s.hlsUrl) return { url: abs(s.hlsUrl), mime: 'application/vnd.apple.mpegurl', related, meta };
           const vAll = ad.filter((x) => /^video\//.test(x.type));
           const vo = pickVideo(vAll.filter(isAvc)) || pickVideo(vAll.filter((x) => /mp4/.test(x.type))) || pickVideo(vAll);
-          if (vo && aud) return { url: abs(vo.url), audioUrl: abs(aud.url), mime: 'video/mp4', related, meta };
+          if (vo && aud) return { url: abs(vo.url), audioUrl: abs(aud.url), mime: 'video/mp4', related, meta, label: h(vo) + 'p ' + codecOf(vo) };
         }
         throw new Error('no playable stream');
       }, 'stream');
-    out.exp = Date.now() + 40 * 60e3; rcache.set(key, out); return out;
+    if (audio) out.label = 'Audio only'; out.exp = Date.now() + 40 * 60e3; rcache.set(key, out); return out;
   }
   const related = async (id) => { const hit = rcache.get(id + 'v') || rcache.get(id + 'a'); if (hit) return { items: hit.related.filter((x) => x.id !== id) }; return { items: (await resolve(id, false)).related.filter((x) => x.id !== id) }; };
   return { search, suggest, home, resolve, related };

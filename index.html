@@ -155,7 +155,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;heigh
 <div id="toast"></div>
 <audio id="aux" playsinline preload="auto"></audio>
 
-<script src="data.js?v=4"></script>
+<script src="data.js?v=5"></script>
 <script>
 'use strict';
 /* ---------- icons ---------- */
@@ -195,7 +195,7 @@ const S = {
   autoplay: store.get('autoplay', true),
   shuffle: store.get('shuffle', false),
   repeat: store.get('repeat', 0),    // 0 off, 1 all, 2 one
-  audioOnly: store.get('audioOnly', false),
+  audioOnly: false, // always start with video on
   speed: 1, tab: 'home', related: [],
 };
 const persist = () => { store.set('queue', S.queue); store.set('idx', S.idx); store.set('history', S.history.slice(0, 100)); store.set('saved', S.saved); store.set('autoplay', S.autoplay); store.set('shuffle', S.shuffle); store.set('repeat', S.repeat); store.set('audioOnly', S.audioOnly); };
@@ -222,6 +222,7 @@ function setSource(r) {
   v.src = r.url;
   if (r.audioUrl) { aux.src = r.audioUrl; v.muted = true; } else { aux.removeAttribute('src'); aux.load(); v.muted = false; }
 }
+v.addEventListener('playing', () => { setTimeout(() => { if (!S.audioOnly && !v.paused && v.videoWidth === 0 && v.readyState >= 2) toast('This iPhone can’t show this video format. Try another video.', 6000); }, 2500); });
 const hasAux = () => !!aux.getAttribute('src');
 v.addEventListener('play', () => { if (hasAux()) { aux.currentTime = v.currentTime; aux.playbackRate = v.playbackRate; aux.play().catch(() => {}); } });
 v.addEventListener('pause', () => { if (hasAux()) aux.pause(); });
@@ -240,7 +241,7 @@ async function playIndex(i, { keepTime = false } = {}) {
   renderPlayerInfo(); renderQueue(); loadRelated(t.id);
   $('#buf').classList.add('on');
   v.poster = t.thumb.replace('mqdefault', 'hqdefault');
-  try { const r = await srcFor(t); if (token !== loadToken) return; setSource(r); }
+  try { const r = await srcFor(t); if (token !== loadToken) return; setSource(r); $('#iC').textContent = t.channel + (r.label ? ' · ' + r.label : ''); }
   catch (e) { if (token !== loadToken) return; $('#buf').classList.remove('on'); toast(e.message || 'Couldn’t load video'); return; }
   v.playbackRate = S.speed;
   if (prevTime) v.addEventListener('loadedmetadata', () => { v.currentTime = prevTime; }, { once: true });
